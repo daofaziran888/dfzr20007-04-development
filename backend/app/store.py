@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.seed import SEED_ROWS
+from app.seed import PH_RECEIPT_SEED, SEED_ROWS
 
 
 class Store:
@@ -14,6 +14,9 @@ class Store:
         self._tables: dict[str, list[dict[str, Any]]] = {
             name: [dict(row) for row in rows] for name, rows in SEED_ROWS.items()
         }
+        # 区间判定回执是只追加的登记簿，和业务表分开存放。
+        from app.ph_interval import receipt_registry
+        receipt_registry.load(PH_RECEIPT_SEED)
 
     def module_names(self) -> list[str]:
         return sorted(self._tables)

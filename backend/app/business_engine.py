@@ -8,6 +8,9 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
+from app import ph_interval
+from app.ph_interval import DEFAULT_SECTION
+
 # 使用延迟导入而非模块级导入，确保测试 reload 后引用最新数据
 def _store():
     from app.store import store as _s
@@ -59,21 +62,129 @@ def parse_numeric(value: Any) -> float | None:
         return None
 
 
+def _quality_section(water_quality_entry: dict[str, Any]) -> str:
+    """水质记录所属河段；未填写的记录沿用通用区间。"""
+    return str(water_quality_entry.get("河段") or DEFAULT_SECTION).strip() or DEFAULT_SECTION
+
+
+def _quality_moment(water_quality_entry: dict[str, Any]) -> datetime:
+    """判定时刻：优先采样时刻，其次采样日期，最后当前时间。"""
+    return (
+        ph_interval.parse_time(water_quality_entry.get("采样时刻"))
+        or ph_interval.parse_time(water_quality_entry.get("采样日期"))
+        or datetime.now()
+    )
+
+
+def _resolve_ph_rule(
+    section: str, at: datetime
+) -> tuple[dict[str, Any] | None, str, datetime]:
+    """解析某河段在指定时刻生效的 pH 区间及判定时刻。
+
+    同一时间同一河段只有一套生效区间；河段没有专属配置时才回落到通用区间。
+    """
+    rules = _store().rows("alert_rule")
+    rule = ph_interval.find_effective_ph_rule(rules, section, at)
+    resolved_section = section
+    if rule is None and section != DEFAULT_SECTION:
+        rule = ph_interval.find_effective_ph_rule(rules, DEFAULT_SECTION, at)
+        resolved_section = DEFAULT_SECTION
+    return rule, resolved_section, at
+
+
+def trial_ph_interval(
+    water_quality_entry: dict[str, Any],
+    *,
+    at: datetime | str | None = None,
+    operator: str | None = None,
+) -> dict[str, Any]:
+    """检测员试算：按河段生效区间判定 pH，并生成一张冻结回执。
+
+    回执会记录当时的河段、上下限、规则版号和检测记录。即便判定为正常，
+    同样出具回执——回执只证明"算过"，是否具备签发资格由核验结果决定。
+    """
+    section = _quality_section(water_quality_entry)
+    moment = ph_interval.parse_time(at) if at else _quality_moment(water_quality_entry)
+    if moment is None:
+        return {
+            "ok": False,
+            "message": "无法解析判定时刻，请补充采样时刻或采样日期",
+            "河段": section,
+        }
+
+    rule, resolved_section, moment = _resolve_ph_rule(section, moment)
+    value = ph_interval.parse_numeric(water_quality_entry.get("pH值"))
+    if value is None:
+        return {"ok": False, "message": "检测记录缺少可解析的pH值", "河段": section}
+    if rule is None:
+        return {
+            "ok": False,
+            "message": f"河段「{section}」在 {ph_interval.format_time(moment)} 没有生效的 pH 区间",
+            "河段": section,
+            "判定时刻": ph_interval.format_time(moment),
+        }
+
+    lower = ph_interval.rule_lower(rule)
+    upper = ph_interval.rule_upper(rule)
+    assert lower is not None and upper is not None
+    receipt = ph_interval.build_receipt(
+        receipt_id=ph_interval.receipt_registry.next_id(moment.year),
+        section=resolved_section,
+        value=value,
+        lower=lower,
+        upper=upper,
+        quality_id=water_quality_entry.get("id"),
+        at=moment,
+        rule=rule,
+        operator=operator or str(water_quality_entry.get("负责人") or "系统"),
+    )
+    ph_interval.receipt_registry.add(receipt)
+    verification = ph_interval.verify_receipt(receipt, _store().rows("alert_rule"), now=moment)
+    return {
+        "ok": True,
+        "河段": resolved_section,
+        "判定时刻": receipt["判定时刻"],
+        "检测记录": water_quality_entry.get("id"),
+        "采用的规则": {
+            "规则ID": rule.get("id"),
+            "规则版号": ph_interval.rule_version(rule),
+            "下限": lower,
+            "上限": upper,
+            "生效起始": rule.get("生效起始"),
+            "生效截止": rule.get("生效截止") or None,
+        },
+        "判定结论": receipt["判定结论"],
+        "是否超标": receipt["是否超标"],
+        "回执": receipt,
+        "核验": verification,
+        "message": (
+            f"pH {value:g} 在 {resolved_section} 区间 {lower:g}–{upper:g} 内，判定"
+            f"{receipt['判定结论']}"
+        ),
+    }
+
+
 def check_water_quality_threshold(
     water_quality_entry: dict[str, Any],
     alert_rules: list[dict[str, Any]],
+    *,
+    at: datetime | str | None = None,
 ) -> list[dict[str, Any]]:
     """检测水质记录是否触发预警规则。
 
     交叉模块流程：水质检测 × 预警规则 → 预警事件
     对每条已确认的预警规则，逐一校验水质指标是否超标。
-    返回触发的规则列表（含实际数值）。
+    pH 值按河段在判定时刻的生效区间判定，上下限本身都算正常；
+    每次 pH 判定都会一并生成区间判定回执。
     """
     triggered = []
     for rule in alert_rules:
         if rule.get("status") != "已确认":
             continue
         indicator = rule.get("指标名称", "")
+        if indicator == ph_interval.PH_INDICATOR:
+            # pH 规则按河段生效区间统一处理，避免同河段多版本重复触发。
+            continue
         threshold_val = parse_numeric(rule.get("预警阈值"))
         if threshold_val is None:
             continue
@@ -90,18 +201,7 @@ def check_water_quality_threshold(
         if actual_val is None:
             continue
 
-        # pH值特殊处理：正常范围 6-9，低于6或高于9视为异常
-        if indicator == "pH值":
-            if actual_val < threshold_val or actual_val > 9.0:
-                triggered.append({
-                    "rule_id": rule.get("id"),
-                    "rule_indicator": indicator,
-                    "threshold": threshold_val,
-                    "actual_value": actual_val,
-                    "trigger_level": rule.get("触发等级", "一般"),
-                    "notify_target": rule.get("通知对象", ""),
-                })
-        elif indicator == "溶解氧":
+        if indicator == "溶解氧":
             # 溶解氧：低于阈值视为异常（越低越差）
             if actual_val < threshold_val:
                 triggered.append({
@@ -123,7 +223,61 @@ def check_water_quality_threshold(
                     "trigger_level": rule.get("触发等级", "一般"),
                     "notify_target": rule.get("通知对象", ""),
                 })
+
+    if any(ph_interval.rule_is_ph(rule) and rule.get("status") == "已确认" for rule in alert_rules):
+        trial = trial_ph_interval(water_quality_entry, at=at)
+        if trial.get("ok") and trial["是否超标"]:
+            rule = trial["采用的规则"]
+            triggered.append({
+                "rule_id": rule["规则ID"],
+                "rule_indicator": ph_interval.PH_INDICATOR,
+                "threshold": rule["下限"],
+                "threshold_upper": rule["上限"],
+                "actual_value": trial["回执"]["实测数值"],
+                "trigger_level": next(
+                    (r.get("触发等级", "一般") for r in alert_rules if r.get("id") == rule["规则ID"]),
+                    "一般",
+                ),
+                "notify_target": next(
+                    (r.get("通知对象", "") for r in alert_rules if r.get("id") == rule["规则ID"]),
+                    "",
+                ),
+                "section": trial["河段"],
+                "rule_version": rule["规则版号"],
+                "quality_id": water_quality_entry.get("id"),
+                "receipt": trial["回执"],
+            })
+
     return triggered
+
+
+def _alert_event_snapshot(
+    water_quality_entry: dict[str, Any],
+    triggered_rule: dict[str, Any],
+) -> dict[str, Any]:
+    """把触发依据整理成预警事件的冻结字段。"""
+    snapshot: dict[str, Any] = {}
+    receipt = triggered_rule.get("receipt")
+    if receipt:
+        snapshot.update({
+            "河段": receipt["河段"],
+            "触发时刻": receipt["判定时刻"],
+            "下限": receipt["下限"],
+            "上限": receipt["上限"],
+            "规则版号": receipt["规则版号"],
+            "检测记录": receipt["检测记录"],
+            "区间判定回执": "",
+            "_pending_receipt_id": receipt["回执编号"],
+        })
+    else:
+        snapshot.update({
+            "河段": triggered_rule.get("section", ""),
+            "下限": triggered_rule.get("threshold", ""),
+            "上限": triggered_rule.get("threshold_upper", ""),
+            "规则版号": triggered_rule.get("rule_version", ""),
+            "检测记录": triggered_rule.get("quality_id", water_quality_entry.get("id")),
+        })
+    return snapshot
 
 
 def auto_create_alert_event(
@@ -133,28 +287,36 @@ def auto_create_alert_event(
     """根据水质超标自动生成预警事件。
 
     交叉模块流程：预警规则+水质检测 → 预警事件
+    pH 事件会带上区间判定回执编号，签发时凭回执认领。
     """
     rows = _store().rows("alert_event")
     event_id = max((int(r.get("id", 0)) for r in rows), default=0) + 1
 
+    snapshot = _alert_event_snapshot(water_quality_entry, triggered_rule)
+    if snapshot.get("下限") not in ("", None) and snapshot.get("上限") not in ("", None):
+        interval_text = f"区间{snapshot['下限']}–{snapshot['上限']}，"
+    else:
+        interval_text = f"超出阈值{triggered_rule['threshold']}，"
+
     event = {
         "id": event_id,
-        "status": "草稿",
+        "status": "待确认",
         "pending": True,
         "abnormal": True,
         "超标指标": triggered_rule["rule_indicator"],
         "实测数值": str(triggered_rule["actual_value"]),
         "所属水域": water_quality_entry.get("所属水域", water_quality_entry.get("水域名称", "未知")),
-        "触发时刻": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "触发时刻": snapshot.get("触发时刻") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "登记编号": f"ALER-{event_id:04d}",
         "负责人": water_quality_entry.get("负责人", "系统自动"),
         "生效版本": "v1",
         "备注说明": (
             f"自动触发：{triggered_rule['rule_indicator']}实测"
-            f"{triggered_rule['actual_value']}，超出阈值{triggered_rule['threshold']}，"
+            f"{triggered_rule['actual_value']}，{interval_text}"
             f"触发等级{triggered_rule['trigger_level']}"
         ),
     }
+    event.update(snapshot)
     rows.append(event)
     return event
 

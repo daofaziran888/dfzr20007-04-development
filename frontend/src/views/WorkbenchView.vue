@@ -28,6 +28,66 @@
       </span>
     </p>
 
+    <section v-if="showsPhPanel" class="ph-panel" data-testid="ph-panel">
+      <header class="ph-panel-head">
+        <strong>{{ phPanelTitle }}</strong>
+        <span class="ph-hint">区间为闭区间，上下限本身都算正常；判定依据会冻结成回执。</span>
+      </header>
+      <form class="filter-bar" @submit.prevent="runPhTrial">
+        <label class="filter-item">
+          <span>检测记录ID</span>
+          <input v-model="phQualityId" data-testid="ph-quality-id" placeholder="例如 7" />
+        </label>
+        <label class="filter-item">
+          <span>判定时刻</span>
+          <input v-model="phAt" data-testid="ph-at" placeholder="YYYY-MM-DD HH:MM:SS，留空取采样时刻" />
+        </label>
+        <button class="btn" data-testid="ph-trial" type="submit" :disabled="phLoading">
+          {{ phLoading ? '试算中…' : '试算 pH 区间' }}
+        </button>
+      </form>
+      <p v-if="phError" class="error-text" data-testid="ph-error">{{ phError }}</p>
+      <div v-if="phResult" class="ph-result" data-testid="ph-result">
+        <p>
+          <span class="ph-tag" :class="phResult.是否超标 ? 'bad' : 'good'">
+            {{ phResult.判定结论 }}
+          </span>
+          河段 {{ phResult.河段 }} ｜ pH {{ phResult.回执.实测数值 }} ｜
+          区间 {{ phResult.采用的规则.下限 }}–{{ phResult.采用的规则.上限 }} ｜
+          规则版号 {{ phResult.采用的规则.规则版号 }}
+        </p>
+        <p>
+          回执 {{ phResult.回执.回执编号 }} ｜ 检测记录 {{ phResult.回执.检测记录 }} ｜
+          判定时刻 {{ phResult.回执.判定时刻 }} ｜
+          签发资格：{{ phResult.核验.具备签发资格 ? '具备' : '不具备' }}
+        </p>
+        <p v-if="phResult.message" class="ph-hint">{{ phResult.message }}</p>
+      </div>
+      <div v-if="receipts.length" class="ph-receipts">
+        <strong>区间判定回执登记簿</strong>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>回执编号</th><th>河段</th><th>区间</th><th>实测</th>
+              <th>结论</th><th>规则版号</th><th>检测记录</th><th>判定时刻</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="receipt in receipts" :key="String(receipt.回执编号)">
+              <td>{{ receipt.回执编号 }}</td>
+              <td>{{ receipt.河段 }}</td>
+              <td>{{ receipt.下限 }}–{{ receipt.上限 }}</td>
+              <td>{{ receipt.实测数值 }}</td>
+              <td>{{ receipt.判定结论 }}</td>
+              <td>{{ receipt.规则版号 }}</td>
+              <td>{{ receipt.检测记录 ?? '—' }}</td>
+              <td>{{ receipt.判定时刻 }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
     <form class="filter-bar" @submit.prevent="reload">
       <label v-for="field in filterFields" :key="field" class="filter-item">
         <span>{{ field }}</span>
@@ -100,9 +160,12 @@ import {
   createEntry,
   downloadEntries,
   listEntries,
+  listPhReceipts,
   moduleMeta,
   runAction as applyAction,
+  trialPh,
 } from '@/api/backend-service'
+import type { PhReceiptRecord, PhTrialResult } from '@/api/backend-service'
 import type { EntryRow } from '@/data/types'
 
 const props = defineProps<{ moduleKey: string }>()
@@ -123,6 +186,46 @@ const stats = computed(() => [
     value: rows.value.filter((row) => row.status === meta.statuses[meta.statuses.length - 1]).length,
   },
 ])
+const showsPhPanel = computed(() => meta.key === 'water_quality' || meta.key === 'alert_rule')
+const phPanelTitle = computed(() =>
+  meta.key === 'alert_rule'
+    ? '按河段维护的 pH 生效区间'
+    : '水质检测 pH 区间试算',
+)
+const phQualityId = ref('7')
+const phAt = ref('')
+const phLoading = ref(false)
+const phError = ref('')
+const phResult = ref<PhTrialResult | null>(null)
+const receipts = ref<PhReceiptRecord[]>([])
+
+async function runPhTrial() {
+  phError.value = ''
+  phResult.value = null
+  const qualityId = Number(phQualityId.value)
+  if (!Number.isFinite(qualityId) || qualityId <= 0) {
+    phError.value = '请填写有效的检测记录ID'
+    return
+  }
+  phLoading.value = true
+  try {
+    phResult.value = await trialPh(qualityId, phAt.value, '当前用户')
+    await loadReceipts()
+  } catch (error) {
+    phError.value = error instanceof Error ? error.message : '试算失败'
+  } finally {
+    phLoading.value = false
+  }
+}
+
+async function loadReceipts() {
+  try {
+    receipts.value = (await listPhReceipts()).items
+  } catch {
+    receipts.value = []
+  }
+}
+
 const statusSummary = computed(() =>
   meta.statuses.map((status) => ({
     status,
@@ -187,5 +290,8 @@ async function reload() {
   }
 }
 
-onMounted(reload)
+onMounted(() => {
+  void reload()
+  if (showsPhPanel.value) void loadReceipts()
+})
 </script>

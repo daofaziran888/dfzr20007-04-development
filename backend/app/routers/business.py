@@ -4,7 +4,9 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
 
+from app import ph_interval
 from app.business_engine import (
     auto_create_alert_event,
     auto_create_eco_restore_from_rectify,
@@ -25,7 +27,10 @@ from app.business_engine import (
     link_sediment_to_eco_restore,
     modules_for_persona,
     persona_for_module,
+    trial_ph_interval,
 )
+from app.ph_interval import receipt_registry
+from app.services import service_for
 from app.store import store
 
 router = APIRouter(prefix="/api/biz", tags=["业务引擎"])
@@ -342,3 +347,140 @@ def check_rectify_deadline_api(rectify_id: int) -> dict[str, Any]:
         "problem": rectify_entry.get("污染问题", ""),
         **check_rectify_deadline(rectify_entry),
     }
+
+# ============================================================
+# 流程11：pH 区间试算 → 区间判定回执 → 预警事件签发
+# ============================================================
+
+
+class PhTrialPayload(BaseModel):
+    at: str | None = None
+    operator: str | None = None
+
+
+class PhSwitchPayload(BaseModel):
+    section: str
+    lower: float
+    upper: float
+    effective_at: str
+    level: str | None = None
+    notify: str | None = None
+    operator: str | None = None
+    remark: str | None = None
+
+
+class ReceiptClaimPayload(BaseModel):
+    operator: str | None = None
+
+
+@router.get("/ph-interval/effective")
+def get_effective_ph_interval(section: str, at: str | None = None) -> dict[str, Any]:
+    """查询某河段在指定时刻生效的 pH 区间。"""
+    moment = ph_interval.parse_time(at) if at else None
+    if at and moment is None:
+        raise HTTPException(status_code=400, detail="at 格式应为 YYYY-MM-DD HH:MM:SS")
+    from datetime import datetime
+    moment = moment or datetime.now()
+    rule = ph_interval.find_effective_ph_rule(store.rows("alert_rule"), section, moment)
+    if rule is None:
+        return {
+            "section": section,
+            "at": ph_interval.format_time(moment),
+            "rule": None,
+            "message": "该河段在此刻没有生效的 pH 区间",
+        }
+    return {
+        "section": section,
+        "at": ph_interval.format_time(moment),
+        "rule": {
+            "id": rule.get("id"),
+            "规则版号": ph_interval.rule_version(rule),
+            "下限": ph_interval.rule_lower(rule),
+            "上限": ph_interval.rule_upper(rule),
+            "生效起始": rule.get("生效起始"),
+            "生效截止": rule.get("生效截止") or None,
+            "触发等级": rule.get("触发等级"),
+        },
+    }
+
+
+@router.get("/ph-receipts")
+def list_ph_receipts(section: str | None = None) -> dict[str, Any]:
+    """查看区间判定回执登记簿。"""
+    receipts = [
+        receipt_registry.get(receipt_id)
+        for receipt_id in sorted(receipt_registry._items)  # noqa: SLF001
+    ]
+    if section:
+        receipts = [r for r in receipts if r and r.get("河段") == section]
+    return {"items": [r for r in receipts if r], "total": len(receipts)}
+
+
+@router.post("/ph-interval/trial/{quality_id}")
+def trial_ph(quality_id: int, payload: PhTrialPayload | None = None) -> dict[str, Any]:
+    """检测员试算：按河段生效区间判定 pH 并出具区间判定回执。
+
+    交叉模块：水质检测 × 预警规则 × 河段生效区间 → 区间判定回执
+    """
+    quality_entry = store.find("water_quality", quality_id)
+    if quality_entry is None:
+        raise HTTPException(status_code=404, detail=f"水质检测记录{quality_id}不存在")
+
+    payload = payload or PhTrialPayload()
+    result = trial_ph_interval(
+        quality_entry,
+        at=payload.at,
+        operator=payload.operator,
+    )
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("message"))
+    return result
+
+
+@router.post("/ph-interval/switch")
+def switch_ph_interval(payload: PhSwitchPayload) -> dict[str, Any]:
+    """把某河段的 pH 区间切换到新版本，旧版本在交界时点截止。"""
+    service = service_for("alert_rule")
+    previous, new_rule, message = service.switch_interval(
+        payload.section,
+        payload.lower,
+        payload.upper,
+        payload.effective_at,
+        level=payload.level,
+        notify=payload.notify,
+        operator=payload.operator,
+        remark=payload.remark,
+    )
+    if new_rule is None:
+        raise HTTPException(status_code=400, detail=message)
+    return {
+        "ok": True,
+        "message": message,
+        "section": payload.section,
+        "previous_rule": previous,
+        "new_rule": new_rule,
+    }
+
+
+@router.get("/ph-receipt/{receipt_id}")
+def get_ph_receipt(receipt_id: str) -> dict[str, Any]:
+    """读取回执，并按"当前"规则版本核验其签发资格。"""
+    receipt = receipt_registry.get(receipt_id)
+    if receipt is None:
+        raise HTTPException(status_code=404, detail=f"区间判定回执{receipt_id}不存在")
+    verification = ph_interval.verify_receipt(receipt, store.rows("alert_rule"))
+    return {"receipt": receipt, "verification": verification}
+
+
+@router.post("/ph-receipt/{receipt_id}/claim")
+def claim_ph_receipt(receipt_id: str, payload: ReceiptClaimPayload | None = None) -> dict[str, Any]:
+    """用一张判定超标的回执认领一张待签发预警事件。"""
+    receipt = receipt_registry.get(receipt_id)
+    if receipt is None:
+        raise HTTPException(status_code=404, detail=f"区间判定回执{receipt_id}不存在")
+    payload = payload or ReceiptClaimPayload()
+    service = service_for("alert_event")
+    event, message = service.create_from_receipt(receipt, operator=payload.operator)
+    if event is None:
+        raise HTTPException(status_code=409, detail=message)
+    return {"ok": True, "message": message, "event": event}
